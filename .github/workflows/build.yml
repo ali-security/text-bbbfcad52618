@@ -1,0 +1,159 @@
+name: build
+
+# golang.org/x/text has no GitHub Actions CI upstream (it is tested on Go's
+# LUCI builders). This workflow mirrors that: `go build ./...` + `go test ./...`
+# on the Go release line the module targets (go.mod: go 1.23.0), and packs the
+# module zip exactly as proxy.golang.org serves it.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated top-level test names to run (empty = full suite)'
+        required: false
+        default: ''
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.7'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Zip a copy of the tree without this CI workflow (upstream ships no .github).
+          SRC="$RUNNER_TEMP/modsrc"
+          rm -rf "$SRC" && mkdir -p "$SRC"
+          git ls-files -z --cached --others --exclude-standard | grep -zv '^\.github/workflows/build\.yml$' | xargs -0 -I{} cp --parents {} "$SRC/"
+          if [ -d "$SRC/.github/workflows" ] && [ -z "$(ls -A "$SRC/.github/workflows")" ]; then rmdir "$SRC/.github/workflows"; fi
+          if [ -d "$SRC/.github" ] && [ -z "$(ls -A "$SRC/.github")" ]; then rmdir "$SRC/.github"; fi
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$HELPER" "$RUNNER_TEMP/out"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$HELPER"
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.23.0
+          go run . golang.org/x/text v0.23.0 "$SRC" "$RUNNER_TEMP/out/v0.23.0.zip"
+          unzip -l "$RUNNER_TEMP/out/v0.23.0.zip" | tail -3
+
+      - name: Build
+        shell: bash
+        run: go build ./...
+
+      - name: Test
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          L="$RUNNER_TEMP/testlogs"
+          mkdir -p "$L"
+          if [ -n "$TEST_FILTER" ]; then
+            go test -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$L/scoped.log"
+            for t in $TEST_FILTER; do grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$L/scoped.log" || { echo "selected test $t did not run"; exit 1; }; done
+            awk '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} END{printf "TEST SUMMARY: %d passed, %d failed\n", p, f}' "$L/scoped.log"
+            exit 0
+          fi
+
+          # Phase 1: the project's standard suite (what Go's x/ builders run).
+          echo "===== Phase 1: go test -v ./... ====="
+          go test -v ./... 2>&1 | tee "$L/1-main.log"
+
+          # Phase 2: the data-driven tests gated behind -long (they download the
+          # Unicode/CLDR data from unicode.org; testtext.SkipIfNotLong). Includes the
+          # unicode/norm conformance tests. Only packages whose test binary defines -long.
+          echo "===== Phase 2: go test -v -long (Unicode/CLDR data tests) ====="
+          go test -v -timeout 30m ./unicode/norm ./unicode/bidi ./unicode/runenames ./width ./currency ./date \
+            ./internal/number ./internal/export/idna ./internal/export/unicode ./collate -long 2>&1 | tee "$L/2-long.log"
+
+          # Phase 3: a patched-path test that skips in module mode.
+          # unicode/norm TestLinking builds a throwaway main.go in a temp dir importing
+          # x/text, which only resolves in GOPATH mode.
+          # (language/display TestLinking stays skipped: its >1.5MB binary-size delta
+          # assertion no longer holds with current Go linkers; upstream never runs it.)
+          echo "===== Phase 3: unicode/norm TestLinking (GOPATH mode) ====="
+          G="$RUNNER_TEMP/gopath"
+          rm -rf "$G" && mkdir -p "$G/src/golang.org/x"
+          cp -R "$GITHUB_WORKSPACE" "$G/src/golang.org/x/text"
+          (cd "$G/src/golang.org/x/text" && GO111MODULE=off GOPATH="$G" go test -v -run '^TestLinking$' ./unicode/norm) 2>&1 | tee "$L/3-extra.log"
+
+          skip_report() {
+            awk '
+              /^=== (RUN|CONT|NAME|PAUSE)[[:space:]]/ { cur=$3; next }
+              /^[[:space:]]*--- SKIP: / {
+                n=$3
+                if (n in why) r=why[n]
+                else if (n ~ /^TestSelect\//) r="feature/plural message_test.go:173 chkError calls t.SkipNow() once the expected error was returned and matched (error case verified)"
+                else r="(no message logged)"
+                print "  SKIP " n " -- " r
+                next
+              }
+              /^[[:space:]]*--- (PASS|FAIL): / { next }
+              /^[[:space:]]+[A-Za-z0-9_]+\.go:[0-9]+: / { if (cur != "") { l=$0; sub(/^[[:space:]]+/, "", l); why[cur]=substr(l, 1, 200) } }
+            ' "$1"
+          }
+          summary() {
+            awk -v name="$2" '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} /^[[:space:]]*--- SKIP/{s++} $1=="ok"{ok++} $1=="FAIL"&&NF>1{bad++} END{printf "%s: %d passed, %d failed, %d skipped; packages ok=%d failed=%d\n", name, p, f, s, ok, bad}' "$1"
+          }
+          echo "===== Skipped tests with reasons ====="
+          echo "Phase 1 (standard suite) skips; the -long ones run in phase 2, unicode/norm TestLinking in phase 3:"
+          skip_report "$L/1-main.log"
+          echo "  note: language/display TestLinking (dict_test.go:26) cannot build its probe binary in module mode, and in GOPATH mode its >1.5MB size-delta assertion fails on current Go linkers, so it is not re-run; currency TestLinking is unconditionally skipped upstream (golang.org/issue/17538); secure/precis TestStringMallocs is an upstream TODO skip (allocs > 0); message TestCountMallocs skips by design when GOMAXPROCS>1 and its allocation bounds (copied from an old fmt) fail on current Go when forced to GOMAXPROCS=1."
+          echo "Phase 2 (-long) skips:"
+          skip_report "$L/2-long.log"
+          echo "Phase 3 skips:"
+          skip_report "$L/3-extra.log"
+          echo "===== Test summaries ====="
+          summary "$L/1-main.log" "Phase 1 standard suite"
+          summary "$L/2-long.log" "Phase 2 -long data suite"
+          summary "$L/3-extra.log" "Phase 3 norm linking"
+          cat "$L/1-main.log" "$L/2-long.log" "$L/3-extra.log" > "$L/all.log"
+          awk '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} /^[[:space:]]*--- SKIP/{s++} END{printf "TEST SUMMARY: %d passed, %d failed, %d skipped (all phases)\n", p, f, s}' "$L/all.log"
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/out/v0.23.0.zip
+          if-no-files-found: error
